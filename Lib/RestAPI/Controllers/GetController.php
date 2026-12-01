@@ -17,6 +17,7 @@ use MikoPBX\Modules\PbxExtensionUtils;
 use MikoPBX\PBXCoreREST\Controllers\Modules\ModulesControllerBase;
 use MikoPBX\PBXCoreREST\Lib\PbxExtensionsProcessor;
 use Modules\ModuleAutoprovision\Lib\Autoprovision;
+use Modules\ModuleAutoprovision\Lib\Phonebook\GrandstreamPhonebook;
 use Modules\ModuleAutoprovision\Lib\Phonebook\YealinkPhonebook;
 use Modules\ModuleAutoprovision\Lib\ProvisionUrl;
 use Modules\ModuleAutoprovision\Models\ModuleAutoprovision;
@@ -88,10 +89,16 @@ class GetController extends ModulesControllerBase
             // trailing {"meta":{"timestamp":..,"hash":..}} envelope, which corrupts the
             // XML / config payload the phone is downloading.
             $this->terminateStreamedResponse();
-        }elseif ($uri === '/grandstream'){
+        } elseif ($uri === '/grandstream'
+            || $uri === '/grandstream/'
+            || $uri === '/grandstream/phonebook.xml') {
+            // Без имени файла в настройке телефон сам запрашивает
+            // <путь>/phonebook.xml (Grandstream XML Phonebook Guide).
+            // Остальные подпути не перехватываем — под /grandstream/ могут
+            // жить URI-шаблоны (TemplatesUri) и per-MAC конфиги.
             $this->echoPhoneBookGrandStream($uri);
             $this->response->sendRaw();
-            $this->logHttpRequest(200, ['kind' => 'phonebook-grandstream']);
+            $this->logHttpRequest(200, ['kind' => 'phonebook-grandstream', 'uri' => $uri]);
             $this->terminateStreamedResponse();
         }
         $manager = $this->di->get('modelsManager');
@@ -242,11 +249,15 @@ class GetController extends ModulesControllerBase
         exit;
     }
 
+    /**
+     * Телефонная книга в формате Grandstream XML Phonebook. При настройке
+     * «путь без имени файла» аппарат сам запрашивает <путь>/phonebook.xml
+     * (https://documentation.grandstream.com/knowledge-base/xml-phonebook-guide/).
+     */
     private function echoPhoneBookGrandStream($uri):void
     {
-        $bookUsers = [];
-        $phoneBook = "<?xml version='1.0' encoding='UTF-8'?>".PHP_EOL;
-        $phoneBook.= "<AddressBook>".PHP_EOL;
+        $groups = [];
+        $userGroups = [];
         $manager = $this->di->get('modelsManager');
         if(class_exists('\Modules\ModuleUsersGroups\Models\UsersGroups')
             && PbxExtensionUtils::isEnabled('ModuleUsersGroups')){
@@ -270,16 +281,11 @@ class GetController extends ModulesControllerBase
             ];
             $groupsData = $manager->createBuilder($parameters)->getQuery()->execute()->toArray();
             foreach ($groupsData as $group){
-                $bookUsers[$group['user_id']] = $group['group_id'];
-
-                $idText = '<id>'.$group['group_id'].'</id>';
-                if(stripos($phoneBook,$idText) !== false){
-                    continue;
+                $groupId = (string)$group['group_id'];
+                $userGroups[(string)$group['user_id']] = $groupId;
+                if (!isset($groups[$groupId])) {
+                    $groups[$groupId] = ['id' => $groupId, 'name' => (string)$group['name']];
                 }
-                $phoneBook.= '<pbgroup>'.PHP_EOL.
-                             "\t".$idText.PHP_EOL.
-                             "\t".'<name>'.trim($group['name']).'</name>'.PHP_EOL.
-                             '</pbgroup>'.PHP_EOL;
             }
         }
 
@@ -304,25 +310,23 @@ class GetController extends ModulesControllerBase
             ],
         ];
         $users = $manager->createBuilder($parameters)->getQuery()->execute()->toArray();
+        $contacts = [];
         foreach ($users as $userData) {
-            $groupId = $bookUsers[$userData['user_id']]??'';
-            $phoneBook.='<Contact>'.PHP_EOL.
-                        "\t".'<id>'.$userData['user_id'].'</id>'.PHP_EOL.
-                        "\t".'<FirstName>'.trim($userData['username']).'</FirstName>'.PHP_EOL.
-                        "\t".'<Phone type="Work">'.PHP_EOL.
-                        "\t\t".'<phonenumber>'.$userData['number'].'</phonenumber>'.PHP_EOL.
-                        "\t\t".'<accountindex>0</accountindex>'.PHP_EOL.
-                        "\t".'</Phone>'.PHP_EOL;
-
-            if(!empty($groupId)){
-                $phoneBook.="\t".'<Group>'.$groupId.'</Group>'.PHP_EOL;
-            }
-            $phoneBook.='</Contact>'.PHP_EOL;
+            $contacts[] = [
+                'name'     => (string)$userData['username'],
+                'number'   => (string)$userData['number'],
+                'group_id' => $userGroups[(string)$userData['user_id']] ?? '',
+            ];
         }
-        $phoneBook.= "</AddressBook>".PHP_EOL;
 
+        $phoneBook = GrandstreamPhonebook::render(array_values($groups), $contacts);
+
+        $fileName = basename($uri);
+        if (!str_ends_with(strtolower($fileName), '.xml')) {
+            $fileName .= '.xml';
+        }
         $this->response->setHeader('Content-Description', "config file");
-        $this->response->setHeader('Content-Disposition', "attachment; filename=".basename($uri).'.xml');
+        $this->response->setHeader('Content-Disposition', "inline; filename={$fileName}");
         $this->response->setHeader('Content-type', "text/xml; charset=UTF-8");
         $this->response->setHeader('Content-Length', (string)strlen($phoneBook));
         $this->response->setHeader('Content-Transfer-Encoding', "binary");
